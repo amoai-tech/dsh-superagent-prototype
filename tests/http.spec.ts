@@ -7,7 +7,7 @@ import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
-type Handler = (req: unknown, res: unknown) => Promise<void>
+type Handler = (req: unknown, res: unknown, peer?: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
@@ -20,7 +20,7 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
     const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, { principal: { kind: 'owner' } } as never)
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
 }
@@ -95,4 +95,26 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('exposes only redacted health to the loopback supervisor and protects management with owner admission', async () => {
+  const routes = new Map<string, { auth?: string; handler: Handler }>()
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { path: string; auth?: string; handler: Handler }) => { routes.set(route.path, route); return () => {} } } }
+  registerHttp(ctx as never, { ready: Promise.resolve(), health: { runtime: { state: 'error', detail: 'private operational detail' } },
+    setupProblem: { code: 'repositoryUnset', detail: 'private setup detail' } } as unknown as HttpHost)
+  const health = routes.get('/orchestrator/health')!, admin = routes.get('/orchestrator')!
+  expect(health.auth).toBe('anonymous')
+  expect(admin.auth).toBe('required')
+  const call = async (route: typeof health, method = 'GET', peer?: unknown, headers = { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }) => {
+    let status = 0, text = ''
+    await route.handler({ method, headers, url: '/orchestrator/health' }, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, peer)
+    return { status, text }
+  }
+  const response = await call(health)
+  expect(response.status).toBe(200)
+  expect(response.text).toContain('repositoryUnset')
+  expect(response.text).not.toContain('private')
+  expect((await call(health, 'POST')).status).toBe(403)
+  expect((await call(admin)).status).toBe(403)
+  expect((await call(admin, 'GET', { principal: { kind: 'guest' } })).status).toBe(403)
 })

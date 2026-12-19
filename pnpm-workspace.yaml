@@ -1,0 +1,7 @@
+packages:
+  - .
+
+# cordis-plugin-loader 1.2.0-alpha.3 peers on include ~1.2.0-alpha.3, but the
+# old lockfile still satisfied it with 1.0.9, whose API lacks parseEntryYaml.
+overrides:
+  '@deepseek-ai/cordis-plugin-include': 1.2.0-alpha.3

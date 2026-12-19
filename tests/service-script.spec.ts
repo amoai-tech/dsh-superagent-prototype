@@ -49,7 +49,7 @@ afterEach(() => {
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise(resolve => execFile('python3', [join(root, 'scripts', 'dsh-superagent'), ...args],
-    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
+    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_HOME: join(root, 'dsh-home'), DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
       timeout: 20_000 },
     (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
 }
@@ -104,6 +104,21 @@ it('records the service PID at start, and still refuses a second instance the sc
   expect(again).toMatchObject({ code: 1, stderr: expect.stringContaining('Multiple dsh-superagent processes') })
   expect(await status('superagent')).toMatchObject({ pids: [pid, second] })
 }, 20_000)
+it('uses the trusted profile-local startup launcher instead of an unrelated global dsh', async () => {
+  const url = await answering()
+  const pid = sleeper()
+  writeFileSync(join(root, 'pane'), `${pid}\n`)
+  started(service(pid))
+  const dir = join(root, 'dsh-home', 'profiles', 'superagent')
+  mkdirSync(dir, { recursive: true })
+  const launcher = join(dir, 'start-with-supabase.sh')
+  writeFileSync(launcher, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
+  expect(await run('start', '--url', url, '--timeout', '10')).toMatchObject({ code: 0 })
+  const tmux = readFileSync(join(root, 'tmux.log'), 'utf8')
+  expect(tmux).toContain(`exec '${launcher}' >>`)
+  expect(tmux).not.toContain('exec ' + join(root, 'bin', 'dsh') + ' --profile')
+}, 20_000)
+
 it('waits only for the process it stopped', async () => {
   const pid = sleeper()
   // Another instance shows up once the stopped one ended.

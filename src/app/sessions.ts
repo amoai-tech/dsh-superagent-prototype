@@ -49,7 +49,7 @@ export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-super
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
-    'agent-preset/selected'(sessionId: string, agentPreset: string): void
+    'agent-preset/selected'(sessionId: SessionId, agentPreset: string): void
   }
 }
 /**
@@ -58,6 +58,26 @@ declare module '@deepseek-ai/cordis' {
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
+/** Only the existing Jev MCP's bounded judgment and opt-in browser tools may extend Executor tool access.
+ * Keep all other MCP namespaces (Supabase, credentials, admin tools) excluded by workOnly.
+ * Names are the server-qualified names defined by @deepseek-ai/dsh-mcp-client. */
+export const JEV_JUDGMENT_TOOLS = [
+  'mcp__jev__jev_find', 'mcp__jev__jev_rerank', 'mcp__jev__jev_classify', 'mcp__jev__jev_decide',
+  'mcp__jev__jev_noul', 'mcp__jev__jev_verify', 'mcp__jev__jev_gate', 'mcp__jev__jev_review',
+  'mcp__jev__jev_audit', 'mcp__jev__jev_extract', 'mcp__jev__jev_compare', 'mcp__jev__jev_screen',
+] as const
+export const JEV_WORK_TOOLS = [...JEV_JUDGMENT_TOOLS, 'mcp__jev_browser__jev_navigate'] as const
+
+/** Restrict dynamically registered external MCP tools too: inherited-tool masks do not cover agent-local registrations.
+ * Native browser providers own their per-session tools; this guard adds no tool access.
+ * Shell/CLI access remains governed by the existing execution environment, not by this MCP guard.
+ */
+function profileMcpDenial(name: string | undefined, allowed: readonly string[]): string | undefined {
+  if (!name?.startsWith('mcp__') || allowed.includes(name)
+    || name.startsWith('mcp__playwright-mcp__') || name.startsWith('mcp__chrome-devtools-mcp__')) return undefined
+  return 'External MCP tool is not authorized for this Superagent role'
+}
+
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
@@ -134,7 +154,7 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
+  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, gives workers write-confined permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -149,7 +169,9 @@ export class Sessions {
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    // Workers write only inside their Ticket workspace and never wait for a person.
+    // The router remains full-access because it supervises Sources and executors.
+    ctx.permissionPresets.set(result.agent.session, role === 'worker' ? 'worker-isolated' : 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -260,8 +282,14 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+      // The router may request read-only Jev judgments for ticket triage without gaining browser,
+      // database, credential, or other profile tools. Skip absent MCP tools without failing startup.
+      const inherited = scopeParentOf(agent)
+      const availableJev = JEV_JUDGMENT_TOOLS.filter(name => agent.ctx.tools.get(name, inherited))
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: [
+        'skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...availableJev,
+      ] }),
+        agent.ctx.tools.guard(execution => profileMcpDenial(execution.name, JEV_JUDGMENT_TOOLS) ?? noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
@@ -289,10 +317,10 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    const allow = [...WORK_TOOLS, ...JEV_WORK_TOOLS].filter(name => agent.ctx.tools.get(name, parent))
+    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : profileMcpDenial(execution?.name, JEV_WORK_TOOLS)
     })]
   }
   /**

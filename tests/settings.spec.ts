@@ -99,3 +99,13 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
 })
+
+it('defaults the Executor task budgets to off and rejects values outside their ranges', async () => {
+  const { ExecutorConfigSchema } = await import('../src/policy.ts')
+  expect(ExecutorConfigSchema.parse({})).toMatchObject({ maxTaskMinutes: 0, maxTaskTokens: 0 })
+  expect(ExecutorConfigSchema.parse({ maxTaskMinutes: 45, maxTaskTokens: 2_000_000 }))
+    .toMatchObject({ maxTaskMinutes: 45, maxTaskTokens: 2_000_000 })
+  expect(() => ExecutorConfigSchema.parse({ maxTaskMinutes: 1441 })).toThrow()
+  expect(() => ExecutorConfigSchema.parse({ maxTaskTokens: -1 })).toThrow()
+  expect(() => ExecutorConfigSchema.parse({ maxTaskTokens: 10_000_001 })).toThrow()
+})

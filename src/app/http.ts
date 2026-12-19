@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
@@ -231,10 +231,22 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
   const disposers = [
-    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
+    // Loopback supervisor liveness only. No tickets, prompts, settings, identities,
+    // source details, credentials or mutation operations are exposed here.
+    ctx.webServer.register({ kind: 'exact', path: '/orchestrator/health', auth: 'anonymous', handler: (req, res) => {
+      if (req.method !== 'GET' || ctx.webServer.port === undefined || !sameOrigin(req, ctx.webServer.port)) {
+        json(res, 403, { error: 'Same-origin health request required' }); return
+      }
+      const problem = (value: SetupProblem | undefined) => value ? { code: value.code, detail: value.code } : null
+      const health = Object.fromEntries(Object.entries(runtime.health).map(([name, value]) =>
+        [name, { state: value.state, detail: value.state === 'error' ? value.code ?? 'See authenticated dashboard' : '' }]))
+      json(res, 200, { health, setup: { problem: problem(runtime.setupProblem), feishuProblem: problem(runtime.feishuProblem) } })
+    } }),
+    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', auth: 'required', handler: async (req, res, peer) => {
+      if (peer?.principal.kind !== 'owner') { json(res, 403, { error: 'Owner authentication required' }); return }
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (ctx.webServer.port === undefined || !sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))

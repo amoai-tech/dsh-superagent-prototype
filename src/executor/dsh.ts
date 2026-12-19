@@ -20,6 +20,15 @@ import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
+/** The latest cumulative token total a worker session reported, or 0 before its first usage event. */
+const lastUsage = (agent: Agent): number => {
+  const events = agent.session.snapshotEvents()
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]! as { type: string; data?: { usage?: { totalTokens?: number } } }
+    if (event.type === 'usage') return event.data?.usage?.totalTokens ?? 0
+  }
+  return 0
+}
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
 /** Returns the ticket ID for a worker session ID (`worker-<ticketId>`), or undefined for non-worker sessions. */
@@ -206,6 +215,9 @@ export class WorkerSlots {
  */
 export class DshExecutor implements Executor {
   private readonly disposers: (() => void)[] = []
+  /** Per-ticket task budgets armed at launch: worker time across turns, and tokens since launch. */
+  private readonly budgets = new Map<string, { assignmentId: string; maxSeconds: number; maxTokens: number;
+    baselineTokens: number; remainingMs: number; startedAt: number; timer?: ReturnType<typeof setTimeout> }>()
   private readonly slots: WorkerSlots
   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
   private readonly transient = new Map<string, number>()
@@ -415,12 +427,71 @@ export class DshExecutor implements Executor {
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
   private failed(ticketId: string, summary: string): void {
+    this.clearBudget(ticketId)
     this.host.store.atomic(() => {
       const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
       this.relay(resultRelay(updated, 'failed', summary))
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
+  /** Arms an assignment's optional time and token budgets; 0 disables either. */
+  private armBudget(ticket: Ticket, assignment: Assignment, agent: Agent): void {
+    this.clearBudget(ticket.id)
+    const { maxTaskMinutes, maxTaskTokens } = this.host.store.settings().executor
+    if (!maxTaskMinutes && !maxTaskTokens) return
+    this.budgets.set(ticket.id, { assignmentId: assignment.id, maxSeconds: maxTaskMinutes * 60, maxTokens: maxTaskTokens,
+      baselineTokens: lastUsage(agent), remainingMs: maxTaskMinutes * 60_000, startedAt: 0 })
+  }
+  /** Starts a worker turn's share of the time budget. */
+  private resumeBudget(agent: Agent): void {
+    const ticketId = ticketOfSession(agent.id) ?? ''
+    const entry = this.budgets.get(ticketId)
+    if (!entry || entry.startedAt) return
+    if (entry.maxSeconds && entry.remainingMs <= 0) {
+      entry.startedAt = Date.now()
+      this.timeBudgetExceeded(ticketId)
+      return
+    }
+    if (!entry.remainingMs) return
+    entry.startedAt = Date.now()
+    entry.timer = setTimeout(() => { this.timeBudgetExceeded(ticketOfSession(agent.id) ?? '') }, entry.remainingMs)
+    this.timers.add(entry.timer)
+  }
+  /** Stops the clock while the worker is idle, so waiting for a person does not consume the time budget. */
+  private pauseBudget(agent: Agent): void {
+    const entry = this.budgets.get(ticketOfSession(agent.id) ?? '')
+    if (!entry || !entry.startedAt) return
+    entry.remainingMs = Math.max(0, entry.remainingMs - (Date.now() - entry.startedAt))
+    entry.startedAt = 0
+    if (entry.timer) { clearTimeout(entry.timer); this.timers.delete(entry.timer); delete entry.timer }
+  }
+  /** Forgets a ticket's budget and clears its timer. */
+  private clearBudget(ticketId: string): void {
+    const entry = this.budgets.get(ticketId)
+    if (!entry) return
+    if (entry.timer) { clearTimeout(entry.timer); this.timers.delete(entry.timer) }
+    this.budgets.delete(ticketId)
+  }
+  /** Fails a live assignment whose worker used its time budget. */
+  private timeBudgetExceeded(ticketId: string): void {
+    const entry = this.budgets.get(ticketId)
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!entry || !entry.startedAt || !ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== entry.assignmentId) return
+    const minutes = Math.round(entry.maxSeconds / 60)
+    this.clearBudget(ticketId)
+    this.failed(ticketId, `Task time budget exceeded (${minutes} minutes of worker time).`)
+    this.stopWork(ticketId, 'time budget exceeded')
+  }
+  /** Fails a live assignment whose worker passed its token budget. */
+  private checkTokenBudget(ticketId: string, total: number): void {
+    const entry = this.budgets.get(ticketId)
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!entry?.maxTokens || !ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== entry.assignmentId) return
+    if (total - entry.baselineTokens <= entry.maxTokens) return
+    this.clearBudget(ticketId)
+    this.failed(ticketId, `Task token budget exceeded (${entry.maxTokens.toLocaleString()} tokens).`)
+    this.stopWork(ticketId, 'token budget exceeded')
+  }
   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
     const current = () => {
       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
@@ -440,6 +511,7 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
     if (!current()) return
+    this.armBudget(ticket, assignment, agent)
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return
@@ -478,12 +550,26 @@ export class DshExecutor implements Executor {
     const ctx = this.host.context
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
-      if (status === 'running') { this.settling.get(ticketOfSession(agent.id) ?? '')?.abort(); return }
+      if (status === 'running') {
+        this.settling.get(ticketOfSession(agent.id) ?? '')?.abort()
+        this.resumeBudget(agent)
+        return
+      }
       // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's.
       if (status !== 'idle' || cancelled.delete(agent) || this.host.closing()) return
+      this.pauseBudget(agent)
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
+    }))
+    // Token budgets read the cumulative usage each step reports for a worker session.
+    this.disposers.push(ctx.on('session/event', (session, event) => {
+      // Session usage is persisted and emitted with the rest of the log, but the Cordis event union omits it.
+      const usage = event as { type: string; data?: { usage?: { totalTokens?: number } } }
+      if (usage.type !== 'usage') return
+      const ticketId = ticketOfSession(session.id)
+      if (ticketId === undefined || this.host.closing()) return
+      this.checkTokenBudget(ticketId, usage.data?.usage?.totalTokens ?? 0)
     }))
     // A person's message typed into a worker's Session, which the ticket does not record.
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
