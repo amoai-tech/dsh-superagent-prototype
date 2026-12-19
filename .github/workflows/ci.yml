@@ -24,3 +24,16 @@ jobs:
       - run: npm install -g pnpm@11.7.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+  profile-smoke:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - run: npm install -g pnpm@11.7.0 @deepseek-ai/dsh@0.3.0-rc.4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: bash scripts/ci-profile-smoke.sh
