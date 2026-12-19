@@ -3,7 +3,7 @@ name: ci
 on:
   workflow_dispatch:
   push:
-    branches: [main, dsh-0.2.3-alpha.4]
+    branches: [main, compat/dsh-0.3.0-rc.4]
   pull_request:
 
 permissions:
