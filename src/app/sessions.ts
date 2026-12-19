@@ -78,6 +78,25 @@ function profileMcpDenial(name: string | undefined, allowed: readonly string[]):
   return 'External MCP tool is not authorized for this Superagent role'
 }
 
+// Research tools only. The loader accepts raw MCP names, not public names.
+const RESEARCH_MCP = {
+  firecrawl: ['firecrawl_search', 'firecrawl_scrape'],
+  context7: ['resolve-library-id', 'query-docs'],
+} as const
+export const RESEARCH_WORK_TOOLS = Object.entries(RESEARCH_MCP).flatMap(([server, tools]) =>
+  [`mcp__${server}__load_tools`, ...tools.map(tool => `mcp__${server}__${tool}`)])
+
+function researchMcpDenial(name: string | undefined, input: unknown): string | undefined {
+  for (const [server, tools] of Object.entries(RESEARCH_MCP)) {
+    if (name !== `mcp__${server}__load_tools`) continue
+    const requested = (input as { tools?: unknown } | undefined)?.tools
+    if (!Array.isArray(requested) || !requested.length || requested.some(tool => !tools.some(allowed => allowed === tool))) {
+      return 'Only explicitly authorized research tools may be loaded'
+    }
+  }
+  return undefined
+}
+
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
@@ -317,10 +336,10 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = [...WORK_TOOLS, ...JEV_WORK_TOOLS].filter(name => agent.ctx.tools.get(name, parent))
+    const allow = [...WORK_TOOLS, ...JEV_WORK_TOOLS, ...RESEARCH_WORK_TOOLS].filter(name => agent.ctx.tools.get(name, parent))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : profileMcpDenial(execution?.name, JEV_WORK_TOOLS)
+      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : profileMcpDenial(execution?.name, [...JEV_WORK_TOOLS, ...RESEARCH_WORK_TOOLS]) ?? researchMcpDenial(execution?.name, execution?.arguments)
     })]
   }
   /**

@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, expectTypeOf, it, vi
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { JEV_JUDGMENT_TOOLS, JEV_WORK_TOOLS } from '../src/app/sessions.ts'
+import { JEV_JUDGMENT_TOOLS, JEV_WORK_TOOLS, RESEARCH_WORK_TOOLS } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
@@ -186,7 +186,7 @@ beforeEach(async () => {
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
-        ...JEV_WORK_TOOLS, 'mcp__supabase__execute_sql', 'mcp__onepassword__get_item',
+        ...JEV_WORK_TOOLS, ...RESEARCH_WORK_TOOLS, 'mcp__supabase__execute_sql', 'mcp__onepassword__get_item',
         ...['linear','railway','firecrawl','supabase','supabase_ipix_open','context7','copilotkit','mastra_docs'].map(name => 'mcp__' + name + '__load_tools')]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
@@ -1588,7 +1588,7 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: [
-    'read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', ...JEV_WORK_TOOLS,
+    'read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', ...JEV_WORK_TOOLS, ...RESEARCH_WORK_TOOLS,
   ] }])
   // Jev tools are explicitly permitted only for active Executors; unrelated MCP namespaces stay blocked.
   const workerAllow = (restricts.get(sessionId)![0] as { allow: string[] }).allow
@@ -1606,7 +1606,7 @@ it('blocks on-demand MCP loaders and dynamically loaded external tools for worke
   const { sessionId } = await acceptedTicket()
   const workerAllow = (restricts.get(sessionId)![0] as { allow: string[] }).allow
   const routerAllow = (restricts.get(runtime.masterId)![0] as { allow: string[] }).allow
-  const servers = ['linear','railway','firecrawl','supabase','supabase_ipix_open','context7','copilotkit','mastra_docs']
+  const servers = ['linear','railway','supabase','supabase_ipix_open','copilotkit','mastra_docs']
   for (const server of servers) {
     const loader = 'mcp__' + server + '__load_tools'
     expect(workerAllow).not.toContain(loader)
@@ -1617,6 +1617,15 @@ it('blocks on-demand MCP loaders and dynamically loaded external tools for worke
       }
     }
   }
+  for (const name of RESEARCH_WORK_TOOLS) {
+    expect(workerAllow).toContain(name)
+    expect(routerAllow).not.toContain(name)
+  }
+  const guard = guards.get(sessionId)!
+  expect(guard({ name: 'mcp__firecrawl__load_tools', arguments: { tools: ['firecrawl_search'] } })).toBeUndefined()
+  expect(guard({ name: 'mcp__firecrawl__load_tools', arguments: { tools: ['firecrawl_search', 'firecrawl_interact'] } })).toBe('Only explicitly authorized research tools may be loaded')
+  expect(guard({ name: 'mcp__firecrawl__firecrawl_scrape', arguments: {} })).toBeUndefined()
+  expect(guard({ name: 'mcp__firecrawl__firecrawl_interact', arguments: {} })).toBe('External MCP tool is not authorized for this Superagent role')
   expect(guards.get(sessionId)!({ name: 'mcp__jev__jev_verify', arguments: {} })).toBeUndefined()
   expect(guards.get(sessionId)!({ name: 'mcp__jev_browser__jev_navigate', arguments: {} })).toBeUndefined()
   expect(guards.get(sessionId)!({ name: 'mcp__playwright-mcp__browser_navigate', arguments: {} })).toBeUndefined()
@@ -1774,7 +1783,7 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', ...JEV_WORK_TOOLS] }])
+  expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', ...JEV_WORK_TOOLS, ...RESEARCH_WORK_TOOLS] }])
   expect(guards.get('child-1')!()).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
@@ -1796,7 +1805,7 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
     agent.session.header = { parentSession: parent }
     await created.parallel('agent/created', { agent } as never)
   }
-  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', ...JEV_WORK_TOOLS] }])
+  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', ...JEV_WORK_TOOLS, ...RESEARCH_WORK_TOOLS] }])
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
 })
